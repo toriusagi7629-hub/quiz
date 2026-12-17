@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="ja"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>M5 学習サポート</title>
+<style>
+:root{color-scheme:light dark}
+body{font-family:sans-serif;padding:16px}
+button,input{font-size:18px;width:100%;padding:12px;margin:6px 0;box-sizing:border-box}
+img{max-width:100%}
+</style></head><body>
+<input id="key" type="password" placeholder="Gemini APIキー">
+<button id="m5">1. M5Stickに接続</button>
+<button id="cam">2. カメラに接続</button>
+<p>テスト: iPhoneで撮影</p>
+<input id="file" type="file" accept="image/*">
+<p id="log">未接続</p><img id="img" alt="">
+<script>
+const id = n => '7a1e00' + n + '-5b1c-4c6e-9f10-2d3a4b5c6d7e';
+const $ = i => document.getElementById(i);
+const log = t => $('log').textContent = t;
+let txt, cmd, buf, got = 0, busy = false, timer;
+$('key').value = localStorage.getItem('key') || '';
+$('key').onchange = () => localStorage.setItem('key', $('key').value.trim());
+
+async function connect(svc) {
+  const d = await navigator.bluetooth.requestDevice({filters:[{services:[id(svc)]}]});
+  d.addEventListener('gattserverdisconnected', () => { busy = false; log('切断されました。再接続してください'); });
+  return (await d.gatt.connect()).getPrimaryService(id(svc));
+}
+async function listen(ch, fn) {
+  await ch.startNotifications();
+  ch.addEventListener('characteristicvaluechanged', e => fn(e.target.value));
+}
+$('m5').onclick = async () => {
+  try {
+    const s = await connect('01');
+    txt = await s.getCharacteristic(id('03'));
+    await listen(await s.getCharacteristic(id('02')), take);
+    log('M5Stick接続OK');
+  } catch (e) { log('失敗: ' + e.message); }
+};
+$('cam').onclick = async () => {
+  try {
+    const s = await connect('11');
+    cmd = await s.getCharacteristic(id('12'));
+    await listen(await s.getCharacteristic(id('13')), receive);
+    log('カメラ接続OK');
+  } catch (e) { log('失敗: ' + e.message); }
+};
+
+async function reply(t) {
+  clearTimeout(timer);
+  log(t);
+  const b = new TextEncoder().encode(t);
+  try {
+    if (!txt) return;
+    for (let i = 0; i < b.length; i += 180) await txt.writeValue(b.slice(i, i + 180));
+    await txt.writeValue(new Uint8Array([4]));
+  } finally { busy = false; }
+}
+async function take() {
+  if (busy) return;
+  if (!cmd) return reply('カメラ未接続');
+  busy = true; buf = null; got = 0;
+  log('撮影中...');
+  timer = setTimeout(() => reply('画像を受信できません'), 30000);
+  await cmd.writeValue(new Uint8Array([1]));
+}
+function receive(v) {
+  if (!busy) return;
+  const part = new Uint8Array(v.buffer, v.byteOffset, v.byteLength);
+  if (!buf) {
+    const len = v.getUint32(0, true);
+    if (!len) return reply('撮影に失敗しました');
+    buf = new Uint8Array(len);
+    return;
+  }
+  if (got + part.length > buf.length) return reply('受信エラー');
+  buf.set(part, got);
+  got += part.length;
+  log('受信中 ' + Math.round(got / buf.length * 100) + '%');
+  if (got === buf.length) { clearTimeout(timer); ask(); }
+}
+$('file').onchange = async e => {
+  const f = e.target.files[0];
+  if (!f || busy) return;
+  busy = true;
+  try {
+    const img = await createImageBitmap(f);
+    const k = Math.min(1, 1280 / Math.max(img.width, img.height));
+    const c = document.createElement('canvas');
+    c.width = img.width * k; c.height = img.height * k;
+    c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+    const blob = await new Promise(r => c.toBlob(r, 'image/jpeg', 0.85));
+    buf = new Uint8Array(await blob.arrayBuffer());
+    await ask();
+  } catch (err) { busy = false; log('失敗: ' + err.message); }
+  e.target.value = '';
+};
+async function ask() {
+  const url = URL.createObjectURL(new Blob([buf], {type:'image/jpeg'}));
+  $('img').src = url;
+  log('Geminiに送信中...');
+  let s = '';
+  for (let i = 0; i < buf.length; i += 8192) s += String.fromCharCode(...buf.subarray(i, i + 8192));
+  try {
+    const r = await fetch('https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-latest:generateContent', {
+      method:'POST',
+      headers:{'Content-Type':'application/json', 'x-goog-api-key':$('key').value.trim()},
+      signal:AbortSignal.timeout(60000),
+      body:JSON.stringify({contents:[{parts:[
+        {text:'写真の問題を解いてください。最初に答え、次に短い解説を、Markdownを使わず日本語150字以内で。読めなければ「読めません」と答えてください。'},
+        {inline_data:{mime_type:'image/jpeg', data:btoa(s)}}
+      ]}]})
+    });
+    const j = await r.json();
+    if (!r.ok) throw new Error(j.error?.message || r.status);
+    await reply(j.candidates[0].content.parts.map(p => p.text || '').join(''));
+  } catch (e) { await reply('失敗: ' + e.message.slice(0, 80)); }
+}
+</script></body></html>
